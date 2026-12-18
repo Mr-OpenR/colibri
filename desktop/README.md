@@ -1,41 +1,63 @@
-# colibrì desktop
+# Colibri Desktop
 
-The chat page (`ui/`, the one `coli ui` serves) in a window of its own. The
-window is a Tauri v2 shell with no second frontend: it shows the same page the
-browser does, served by the same `ui/server.py`. The model stays where the user
-put it: the window starts and stops colibri's server, it does not carry one.
+The existing Tauri v2 desktop shell opens Colibri's local chat interface and
+now includes a graphical first-run setup. It uses Colibri's own CLI and
+catalog, not a separate inference engine or configuration format.
 
-<p align="center">
-  <img src="../docs/media/desktop/desktop-chat.png" width="900" alt="the colibri window on Windows: the chat page, a question, the reasoning folded, the answer and its speed">
-</p>
-<p align="center"><em>The window on Windows, its page talking to Qwen3.8-Flash-Next on a CPU-only server through an ssh tunnel.</em></p>
+## Quick start (portable release)
 
-## What it does when it opens
+1. Extract the archive for your computer into a writable folder.
+2. Open `colibri-desktop.exe` on Windows or run `colibri-desktop` on macOS
+   and Linux. Keep the files beside the executable.
+3. Review the detected hardware, compatible model recommendation, storage
+   folder, projected download size, model license and backend.
+4. Approve the model download and select **Install & open chat**. Setup selects
+   a context size, resource plan and backend automatically unless overridden.
+   Wait while Colibri downloads, verifies and configures the model.
+5. Chat opens when the local server is ready. Subsequent launches reuse the
+   saved configuration and model files.
 
-1. It finds `coli`: next to the program (a release archive) or above it (this
-   checkout, from `desktop/src-tauri/target/release`). `COLIBRI_COLI` names it
-   by hand.
-2. It finds Python 3: `py -3`, `python`, `python3`, then the usual install
-   folders on Windows (python.org, Anaconda, Miniconda). `COLI_PYTHON` names it
-   by hand.
-3. It finds the colibri server:
-   - one that runs already, the one `coli setup` configured or one on
-     `127.0.0.1:8000`, is used as it is;
-   - otherwise it runs `coli start --no-ui` (the API alone: this window shows
-     the chat, so the server starts no chat UI of its own on port + 790), waits
-     for the model to load and shows how long it has been loading;
-   - with nothing set up it says so, with the command that sets a model up
-     (`coli setup`), and a Retry button.
-4. It serves the chat page with `ui/server.py` on `127.0.0.1:18790` (the next
-   free port up to 18799 when another program holds it) and shows it. The port
-   stays the same from one start to the next because the page keeps its
-   conversations in the browser storage of its address.
+The portable release build includes a pinned relocatable Python interpreter.
+Source builds still accept a system Python 3.10+ or the `COLI_PYTHON` override.
+There is no automatic installation of drivers or system packages.
 
-Closing the window stops the page's server, and the colibri server too when it
-was the window that started it (`coli stop`). A server that was already
-running keeps running.
+| Platform | Release target | System requirements / caveats |
+|---|---|---|
+| Windows | x86-64 | WebView2; current GPU drivers for acceleration |
+| macOS | Apple Silicon arm64 | macOS WebKit; existing engine/runtime requirements (including libomp where linked) |
+| Linux | x86-64, aarch64 | WebKitGTK 4.1; standard distribution runtime libraries; compatible CPU and GPU drivers |
 
-Links that leave colibri open in the system's browser.
+The first release milestone is a portable archive, not a signed MSI, DMG or
+AppImage. Do not bypass OS security warnings. Native signed packages, Windows
+ARM64, Intel macOS and broader Linux compatibility require separate validation.
+
+## Automatic setup
+
+- Reads hardware using `setup_hw.py --json` and compatible catalog candidates
+  using `coli setup --list --json`.
+- Offers fitting **text** models only, with the existing catalog recommendation
+  selected and context set to automatic (or a user-selected size).
+- Uses existing CLI backend detection: Auto, CPU, CUDA and Vulkan. Reported
+  estimates are not measurements and do not guarantee fit or speed. Metal is
+  present in selected upstream macOS engines, but the current setup planner does
+  not automatically configure it; this wizard does not force an unverified
+  Metal backend. Windows CUDA may require the existing separate CUDA artifact.
+- Checks the model and storage selection before executing the install. It
+  does not accept arbitrary shell commands, unlisted repositories or a
+  checksum-bypass option.
+- Requests explicit approval before the potentially large download. An
+  internet connection and any model-specific access/license requirements still
+  apply. Local setup binds the API to 127.0.0.1.
+- Polls the real install state; progress is indeterminate without a known
+  total. Cancel stops the setup child process and retains partial files for
+  the CLI's resume path. Select the same model and storage folder to retry.
+- Verifies that the saved setup reports ready before starting the API.
+- Does not replace an already running Colibri setup/server. Existing
+  configurations open normally; advanced model management remains in Colibri.
+
+Closing the window stops its chat-page server and the inference server it
+started. Servers already running are left running. Links outside Colibri open
+in the system browser.
 
 ## Another server
 
@@ -43,37 +65,36 @@ Links that leave colibri open in the system's browser.
 colibri-desktop --backend http://127.0.0.1:8000
 ```
 
-or `COLIBRI_BACKEND` in the environment: the window then starts nothing and
-stops nothing, and waits for that address when it does not answer yet. An ssh
-tunnel to a server on another machine works the same way.
+Or set `COLIBRI_BACKEND`. The window connects to that server without starting
+or stopping it. An SSH tunnel to another machine works the same way.
 
-## Logs
+## Diagnostics and building
 
-The page's server writes to `colibri-desktop-ui.log` in the system's temporary
-directory. The colibri server it starts writes where `coli start` always does
-(`coli logs`).
-
-## In the release archives
-
-Every archive carries the program next to `coli`: `colibri-desktop.exe` on
-Windows, `colibri-desktop` on Linux and macOS. Windows has the WebView2 runtime
-it needs (part of Windows 10 and 11); Linux needs WebKitGTK 4.1
-(`libwebkit2gtk-4.1-0` on Debian and Ubuntu).
-
-## Build
+The chat-page server writes to `colibri-desktop-ui.log` in the temporary
+directory; the inference server uses the normal `coli logs` location.
 
 ```sh
-cd desktop/src-tauri
-cargo build --release
+cargo build --release --locked --manifest-path desktop/src-tauri/Cargo.toml
+node --test desktop/tests/setup-ui.test.cjs
+python3 -m unittest discover -s desktop/tests -v
+cargo test --locked --manifest-path desktop/src-tauri/Cargo.toml
 ```
 
-The program lands in `desktop/src-tauri/target/release/`; run from there, it
-finds `c/coli` and `ui/server.py` of this checkout. On Linux the build needs
+Run the source-built program from `desktop/src-tauri/target/release/` so that it
+finds `c/coli` and `ui/server.py` in the checkout. Linux builds require
 `libwebkit2gtk-4.1-dev`.
 
-## Validation
+The release workflow packages CPython with `desktop/package_python.py` using a
+platform-specific pinned SHA-256 from Python Build Standalone. It retains the
+distribution's licenses and verifies execution after relocating the archive.
+Update its version and hashes together when patching Python. The Python runtime
+and bundled dependencies retain their own licenses; model licenses vary.
 
-```sh
-cargo fmt --manifest-path src-tauri/Cargo.toml --check
-cargo clippy --manifest-path src-tauri/Cargo.toml -- -D warnings
-```
+## Release acceptance tests
+
+Before calling a release production-ready, run the release matrix, verify the
+extracted archives on clean physical Windows/Linux/macOS systems, and test
+first-run, download interruption/resume, limited disk/RAM, server startup and
+shutdown, offline relaunch, GPU driver availability and actual response speed.
+Test Apple Silicon and NVIDIA hardware specifically; a passing CI compilation
+is not proof of Metal/CUDA acceleration or a working inference session.

@@ -6,7 +6,7 @@ on:
   # A change to this file builds and verifies every archive before a tag depends on
   # it, and publishes nothing (the release job runs on tags only).
   pull_request:
-    paths: ['.github/workflows/release.yml']
+    paths: ['.github/workflows/release.yml', 'desktop/**']
 
 permissions:
   contents: write
@@ -143,16 +143,26 @@ jobs:
       # to run, so the verify step checks that it is in the archive.
       - if: matrix.os == 'ubuntu-24.04' || matrix.os == 'ubuntu-24.04-arm'
         run: bash .github/scripts/apt-install.sh libwebkit2gtk-4.1-dev
+      - name: Test desktop setup UI and packager
+        shell: bash
+        run: |
+          node --test desktop/tests/setup-ui.test.cjs
+          python3 -m unittest discover -s desktop/tests -v
       - name: Build the desktop window
         if: matrix.os != 'windows-latest'
         shell: bash
         working-directory: desktop/src-tauri
-        run: cargo build --release --locked
+        run: |
+          cargo test --locked
+          cargo build --release --locked
       - name: Build the desktop window (Windows)
         if: matrix.os == 'windows-latest'
         shell: pwsh
         working-directory: desktop/src-tauri
-        run: cargo build --release --locked
+        run: |
+          cargo test --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --release --locked
 
       # DeepSeek V4 has its own Makefile and its own target name (`deepseek-v4`,
       # producing `deepseek_v4`), so it never joined the loop above -- and #858 is
@@ -241,9 +251,14 @@ jobs:
           # semplicemente non era stato spedito.
           python3 c/tools/pack_python.py c dist
           cp LICENSE dist/
+          for notice in NOTICE NOTICE.md THIRD_PARTY_NOTICES.md; do
+            if [ -f "$notice" ]; then cp "$notice" dist/; fi
+          done
           # the chat UI (coli web, coli ui) sits next to coli: its page and its server
           mkdir -p dist/ui
           cp ui/index.html ui/server.py ui/agents.py ui/responses_shim.py ui/web.py ui/models.py ui/docs.py ui/README.md dist/ui/
+          python3 desktop/package_python.py "${{ matrix.name }}" dist/python-runtime
+          cp desktop/README.md dist/DESKTOP-README.md
           cd dist
           if [ "${{ matrix.ext }}" = ".exe" ]; then
             7z a colibri-${TAG}-${{ matrix.name }}.zip *
@@ -289,6 +304,18 @@ jobs:
             || { echo "FAIL: the packaged colibri-tui does not run"; exit 1; }
           # the desktop window: present and executable (it needs a display to run)
           test -x colibri-desktop${{ matrix.ext }} || { echo "FAIL: colibri-desktop missing from archive"; ls -la; exit 1; }
+          # The end user's machine need not have Python on PATH. Verify the
+          # bundled interpreter after relocation into the unpacked archive.
+          if [ "${{ matrix.ext }}" = ".exe" ]; then
+            PY_RUNTIME=./python-runtime/python.exe
+          else
+            PY_RUNTIME=./python-runtime/bin/python3
+          fi
+          "$PY_RUNTIME" -I -c "import sys, ssl, ctypes, sqlite3; assert sys.version_info >= (3, 10)"
+          "$PY_RUNTIME" coli --help > /dev/null
+          "$PY_RUNTIME" setup_hw.py --json . > hardware-smoke.json
+          "$PY_RUNTIME" -c "import json; d=json.load(open('hardware-smoke.json', encoding='utf-8')); assert d['disk']['path'] and 'cpu' in d"
+          rm -f hardware-smoke.json
           # Kimi K3 needs tokenizer.json synthesized from tiktoken.model; without this
           # script in the archive the engine ships but cannot be driven by coli chat.
           test -f tools/k3_tokenizer.py || { echo "FAIL: k3_tokenizer.py missing from archive"; exit 1; }
@@ -657,3 +684,4 @@ jobs:
               --title "colibri ${TAG}" \
               --notes "$NOTES"
           fi
+

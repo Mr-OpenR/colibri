@@ -7,6 +7,8 @@
 //! the page's server, and the colibri server when it was this window that
 //! started it.
 
+mod setup;
+
 use std::env;
 use std::fs::{self, File};
 use std::io::{Read, Write};
@@ -47,6 +49,11 @@ struct Shell {
     started: Option<u16>,
     running: bool,
     quitting: bool,
+    setup_preview: Option<setup::Preview>,
+    setup_state_path: Option<PathBuf>,
+    setup_default_dir: Option<String>,
+    setup_preferred: Option<String>,
+    cancel_requested: bool,
 }
 
 type State = Arc<Mutex<Shell>>;
@@ -80,7 +87,7 @@ fn hidden(cmd: &mut Command) -> &mut Command {
 fn probe_python(prog: &Path, pre: &[&str]) -> Option<PathBuf> {
     let out = hidden(Command::new(prog).args(pre).args([
         "-c",
-        "import sys; print(sys.executable if sys.version_info[0] == 3 else '')",
+        "import sys; print(sys.executable if sys.version_info >= (3, 10) else '')",
     ]))
     .stdin(Stdio::null())
     .stderr(Stdio::null())
@@ -93,6 +100,20 @@ fn probe_python(prog: &Path, pre: &[&str]) -> Option<PathBuf> {
 fn find_python() -> Option<PathBuf> {
     if let Some(p) = env::var_os("COLI_PYTHON") {
         return probe_python(Path::new(&p), &[]);
+    }
+    // The portable release includes a checksum-verified, relocatable interpreter.
+    // Explicit COLI_PYTHON still takes precedence for developers.
+    if let Some(coli) = find_coli() {
+        if let Some(root) = coli.parent() {
+            let runtime = root.join("python-runtime").join(if cfg!(windows) {
+                "python.exe"
+            } else {
+                "bin/python3"
+            });
+            if let Some(p) = probe_python(&runtime, &[]) {
+                return Some(p);
+            }
+        }
     }
     let tries: &[(&str, &[&str])] = if cfg!(windows) {
         &[("py", &["-3"]), ("python", &[]), ("python3", &[])]
@@ -112,6 +133,15 @@ fn find_python() -> Option<PathBuf> {
 /// Where the Windows installers put Python, for a machine with none on PATH.
 fn known_pythons() -> Vec<PathBuf> {
     let mut out = Vec::new();
+    if cfg!(target_os = "macos") {
+        for prefix in ["/opt/homebrew", "/usr/local"] {
+            out.push(PathBuf::from(prefix).join("bin/python3"));
+            for minor in (10..=15).rev() {
+                out.push(PathBuf::from(prefix).join(format!("opt/python@3.{minor}/bin/python3")));
+            }
+        }
+        return out;
+    }
     if !cfg!(windows) {
         return out;
     }
@@ -239,11 +269,30 @@ fn coli_run(state: &State, py: &Path, coli: &Path, args: &[&str]) -> Option<(boo
         .stdin(Stdio::null())
         .stdout(out)
         .stderr(err);
-    let child = hidden(&mut cmd).spawn().ok()?;
-    state.lock().unwrap().pending = Some(child);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    {
+        let mut s = state.lock().unwrap();
+        if s.quitting || s.cancel_requested || s.pending.is_some() {
+            return None;
+        }
+        s.pending = Some(hidden(&mut cmd).spawn().ok()?);
+    }
     let ok = loop {
         let mut s = state.lock().unwrap();
         if s.quitting {
+            return None;
+        }
+        if s.cancel_requested {
+            let child = s.pending.take();
+            drop(s);
+            if let Some(mut child) = child {
+                kill_tree(&mut child);
+            }
+            let _ = fs::remove_file(&out_path);
             return None;
         }
         match s.pending.as_mut().map(Child::try_wait) {
@@ -267,7 +316,16 @@ fn coli_run(state: &State, py: &Path, coli: &Path, args: &[&str]) -> Option<(boo
 
 /// The JSON that `--json` prints, after anything printed before it.
 fn json_in(text: &str) -> Option<Value> {
-    serde_json::from_str(&text[text.find('{')?..]).ok()
+    serde_json::from_str(text.trim()).ok().or_else(|| {
+        text.lines().enumerate().find_map(|(i, line)| {
+            let start = line.trim_start();
+            if start.starts_with('{') || start.starts_with('[') {
+                serde_json::from_str(&text.lines().skip(i).collect::<Vec<_>>().join("\n")).ok()
+            } else {
+                None
+            }
+        })
+    })
 }
 
 fn last_lines(text: &str, n: usize) -> String {
@@ -315,6 +373,13 @@ fn backend(state: &State, py: &Path, coli: &Path) -> Result<(String, bool), Fail
     let status = coli_run(state, py, coli, &["status", "--json"])
         .and_then(|(_, t)| json_in(&t))
         .unwrap_or(Value::Null);
+    {
+        let mut s = state.lock().unwrap();
+        s.setup_state_path = status["config_path"].as_str().map(|p| Path::new(p).with_file_name("install-state.json"));
+        s.setup_preferred = status["setup"]["model"]["id"].as_str().map(str::to_string);
+        s.setup_default_dir = status["setup"]["model_dir"].as_str()
+            .and_then(|p| Path::new(p).parent()).map(|p| p.to_string_lossy().into_owned());
+    }
     let configured = if status["server"].is_object() {
         base_of(&status["server"])
     } else {
@@ -425,10 +490,11 @@ fn kill_tree(child: &mut Child) {
 fn start(app: AppHandle, state: State) {
     {
         let mut s = state.lock().unwrap();
-        if s.running {
+        if s.running || s.quitting {
             return;
         }
         s.running = true;
+        s.cancel_requested = false;
     }
     let result = bring_up(&app, &state);
     let mut s = state.lock().unwrap();
@@ -555,9 +621,181 @@ fn status(state: tauri::State<'_, State>) -> Status {
 }
 
 #[tauri::command]
-fn retry(app: AppHandle, state: tauri::State<'_, State>) {
+fn retry(app: AppHandle, window: tauri::WebviewWindow, state: tauri::State<'_, State>) -> Result<(), String> {
+    require_setup_window(&window)?;
     let state = state.inner().clone();
     thread::spawn(move || start(app, state));
+    Ok(())
+}
+
+/// These commands are for the bundled setup page only, never chat content.
+fn require_setup_window(window: &tauri::WebviewWindow) -> Result<(), String> {
+    let url = window.url().map_err(|e| e.to_string())?;
+    let bundled = matches!((url.scheme(), url.host_str()),
+        ("tauri", Some("localhost")) | ("http" | "https", Some("tauri.localhost")));
+    if window.label() != "main" || !bundled || !matches!(url.path(), "/" | "/index.html") {
+        return Err("Setup is only available in the local application window.".into());
+    }
+    Ok(())
+}
+
+fn setup_error(state: &State, key: &str, detail: String) {
+    let mut s = state.lock().unwrap();
+    s.running = false;
+    s.status = Status { key: key.into(), detail, bad: true };
+}
+
+fn ensure_idle(state: &State, py: &Path, coli: &Path) -> Result<(), String> {
+    let (ok, output) = coli_run(state, py, coli, &["status", "--json"])
+        .ok_or("Cannot inspect the current installation")?;
+    let report = json_in(&output).filter(|v| ok && v.is_object())
+        .ok_or_else(|| last_lines(&output, 12))?;
+    if report["install"]["running"].as_bool() == Some(true) {
+        return Err("Another Colibri installation is running. Wait for it to finish before retrying.".into());
+    }
+    if matches!(report["server"]["state"].as_str(), Some("ready" | "loading"))
+        || health(DEFAULT_BACKEND, false).is_some() {
+        return Err("A Colibri server is already running. Use Retry to connect instead of installing another model.".into());
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn setup_scan(window: tauri::WebviewWindow, state: tauri::State<'_, State>, storage: String, backend: String) -> Result<(), String> {
+    require_setup_window(&window)?;
+    if !setup::valid_backend(&backend) || (!storage.is_empty() && !setup::valid_storage(&storage)) {
+        return Err("Enter a valid model folder and backend.".into());
+    }
+    let state = state.inner().clone();
+    let (py, coli, storage, preferred) = {
+        let mut s = state.lock().unwrap();
+        if s.running || s.quitting { return Err("Colibri is busy.".into()); }
+        if !matches!(s.status.key.as_str(), "not_set_up" | "setup_ready" | "setup_scan_failed" | "setup_failed" | "setup_cancelled") {
+            return Err("Setup is not available during startup.".into());
+        }
+        let (py, coli) = s.tools.clone().ok_or("Colibri runtime was not found")?;
+        let storage = if storage.is_empty() { s.setup_default_dir.clone().unwrap_or_else(|| "~/colibri-models".into()) } else { storage };
+        let preferred = s.setup_preferred.clone();
+        s.running = true;
+        s.cancel_requested = false;
+        s.setup_preview = None;
+        s.status = Status { key: "setup_scanning".into(), detail: String::new(), bad: false };
+        (py, coli, storage, preferred)
+    };
+    thread::spawn(move || {
+        let result = (|| -> Result<setup::Preview, String> {
+            ensure_idle(&state, &py, &coli)?;
+            let hw_script = coli.with_file_name("setup_hw.py");
+            if !hw_script.is_file() { return Err("Missing setup_hw.py; reinstall the Colibri runtime.".into()); }
+            let (ok, raw) = coli_run(&state, &py, &hw_script, &["--json", &storage]).ok_or("Hardware detection stopped")?;
+            let hw = json_in(&raw).filter(|v| ok && v.is_object()).ok_or_else(|| last_lines(&raw, 12))?;
+            let root = hw["disk"]["path"].as_str().ok_or("No model folder returned by hardware detection")?;
+            let (ok, raw) = coli_run(&state, &py, &coli, &["setup", "--list", "--json", "--dir", root, "--backend", &backend]).ok_or("Model recommendation stopped")?;
+            let models = json_in(&raw).filter(|v| ok && v.is_array()).ok_or_else(|| last_lines(&raw, 12))?;
+            setup::preview(hw, models, backend, preferred)
+        })();
+        match result {
+            Ok(preview) => {
+                let mut s = state.lock().unwrap();
+                s.running = false;
+                s.setup_preview = Some(preview);
+                s.status = Status { key: "setup_ready".into(), detail: String::new(), bad: false };
+            }
+            Err(error) => setup_error(&state, "setup_scan_failed", error),
+        }
+    });
+    Ok(())
+}
+
+#[derive(Serialize)]
+struct SetupSnapshot {
+    preview: Option<setup::Preview>,
+    progress: Option<Value>,
+}
+
+#[tauri::command]
+fn setup_snapshot(window: tauri::WebviewWindow, state: tauri::State<'_, State>) -> Result<SetupSnapshot, String> {
+    require_setup_window(&window)?;
+    let (preview, path, pid) = {
+        let s = state.lock().unwrap();
+        (s.setup_preview.clone(), s.setup_state_path.clone(), s.pending.as_ref().map(Child::id))
+    };
+    // The state file is atomically written by setup_flow. Ignore stale progress
+    // from previous runs or from another process.
+    let progress = match (path, pid) {
+        (Some(path), Some(pid)) => fs::read_to_string(path).ok()
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            .filter(|v| v["pid"].as_u64() == Some(u64::from(pid))),
+        _ => None,
+    };
+    Ok(SetupSnapshot { preview, progress })
+}
+
+#[tauri::command]
+fn setup_install(app: AppHandle, window: tauri::WebviewWindow, state: tauri::State<'_, State>, model: String, ctx: u32, consent: bool) -> Result<(), String> {
+    require_setup_window(&window)?;
+    let state = state.inner().clone();
+    let (py, coli, args) = {
+        let mut s = state.lock().unwrap();
+        if s.running || s.quitting { return Err("Colibri is busy.".into()); }
+        if !matches!(s.status.key.as_str(), "setup_ready" | "setup_failed" | "setup_cancelled") {
+            return Err("Scan the machine before installing.".into());
+        }
+        let p = s.setup_preview.as_ref().ok_or("Scan the machine before installing")?;
+        let args = setup::install_args(p, &model, ctx, consent)?;
+        let (py, coli) = s.tools.clone().ok_or("Colibri runtime was not found")?;
+        s.running = true;
+        s.cancel_requested = false;
+        s.status = Status { key: "setup_installing".into(), detail: String::new(), bad: false };
+        (py, coli, args)
+    };
+    thread::spawn(move || {
+        let result = (|| -> Result<(), String> {
+            ensure_idle(&state, &py, &coli)?;
+            let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+            let (ok, raw) = coli_run(&state, &py, &coli, &refs).ok_or("Setup stopped")?;
+            if !ok { return Err(last_lines(&raw, 20)); }
+            let (ok, raw) = coli_run(&state, &py, &coli, &["status", "--json"]).ok_or("Cannot verify setup")?;
+            let report = json_in(&raw).filter(|v| ok && v.is_object()).ok_or_else(|| last_lines(&raw, 12))?;
+            if report["setup"]["ready"].as_bool() != Some(true) { return Err("Setup exited without a ready configuration. Retry to resume.".into()); }
+            Ok(())
+        })();
+        {
+            let mut s = state.lock().unwrap();
+            if s.cancel_requested || s.quitting {
+                s.running = false;
+                s.cancel_requested = false;
+                s.status = Status { key: "setup_cancelled".into(), detail: "Partial model files are retained. Install the same model in the same folder to resume.".into(), bad: true };
+                return;
+            }
+            if result.is_ok() {
+                s.status = Status { key: "checking".into(), detail: String::new(), bad: false };
+            } else {
+                s.status = Status { key: "setup_failed".into(), detail: String::new(), bad: true };
+            }
+        }
+        match result {
+            Ok(()) => {
+                // Keep running=true until bring_up finishes so no other setup can start.
+                let outcome = bring_up(&app, &state);
+                let mut s = state.lock().unwrap();
+                s.running = false;
+                if let Err((key, detail)) = outcome { s.status = Status { key: key.into(), detail, bad: true }; }
+            }
+            Err(error) => setup_error(&state, "setup_failed", error),
+        }
+    });
+    Ok(())
+}
+
+#[tauri::command]
+fn setup_cancel(window: tauri::WebviewWindow, state: tauri::State<'_, State>) -> Result<(), String> {
+    require_setup_window(&window)?;
+    let mut s = state.lock().unwrap();
+    if s.status.key != "setup_installing" { return Err("No installation is in progress.".into()); }
+    s.cancel_requested = true;
+    s.status = Status { key: "setup_cancelling".into(), detail: String::new(), bad: false };
+    Ok(())
 }
 
 /// A link that leaves colibri opens in the system's browser, not in this window: http and https
@@ -590,7 +828,7 @@ pub fn run() {
     let state: State = Arc::new(Mutex::new(Shell::default()));
     let app = tauri::Builder::default()
         .manage(state.clone())
-        .invoke_handler(tauri::generate_handler![status, retry])
+        .invoke_handler(tauri::generate_handler![status, retry, setup_scan, setup_snapshot, setup_install, setup_cancel])
         .setup(|app| {
             WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
                 .title("colibrì")
@@ -625,3 +863,4 @@ pub fn run() {
         }
     });
 }
+
